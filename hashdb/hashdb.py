@@ -1,4 +1,5 @@
 import asyncio
+import re
 from contextlib import suppress
 
 import aiohttp
@@ -7,9 +8,10 @@ from redbot.core import commands
 from redbot.core.bot import Red
 from redbot.core.i18n import Translator, cog_i18n
 
+from .resource import SITE, ResourceView
+
 _ = Translator("Converters", __file__)
 
-SITE = "https://hitmandb.glaciermodding.org"
 PREVIOUS, CLOSE, NEXT = "◀️", "❌", "▶️"
 
 
@@ -64,6 +66,40 @@ class HashDB(commands.Cog):
     async def red_delete_data_for_user(self, **kwargs):
         """Nothing to delete."""
         return
+
+    @commands.hybrid_command()
+    async def resource(self, ctx: commands.Context, hash: str):
+        """Show resource details and build history for a 16-digit hexadecimal hash."""
+        query = hash.strip().upper()
+        if not re.fullmatch(r"[0-9A-F]{16}", query):
+            await ctx.reply("Enter a valid 16-character hexadecimal hash.")
+            return
+
+        if ctx.interaction:
+            await ctx.defer()
+
+        timeout = aiohttp.ClientTimeout(total=15)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                data = await search(session, query, "any", 25, 0)
+                if not data["results"]:
+                    await ctx.reply("Resource not found.")
+                    return
+                if data["total"] > 25:
+                    await ctx.reply(f"Too many resource types to list. Open {SITE}/#explore?q={query}")
+                    return
+
+                async with session.get(f"{SITE}/api/catalog") as response:
+                    response.raise_for_status()
+                    catalog = await response.json()
+
+            view = ResourceView(ctx.author.id, data["results"], catalog)
+            embed = view.render()
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, IndexError, TypeError):
+            await ctx.send("Could not load HitmanDB resource details. Please try again later.")
+            return
+
+        view.message = await ctx.reply(embed=embed, view=view)
 
     @commands.hybrid_command()
     async def hashdb(
