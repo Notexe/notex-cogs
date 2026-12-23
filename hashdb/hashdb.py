@@ -12,7 +12,8 @@ from .resource import SITE, ResourceView
 
 _ = Translator("Converters", __file__)
 
-PREVIOUS, CLOSE, NEXT = "◀️", "❌", "▶️"
+SEARCH_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError)
+SEARCH_ERROR_MESSAGE = "Could not load HitmanDB results. Please try again later."
 
 
 async def search(session, query, resource_type, limit, offset):
@@ -54,6 +55,86 @@ def result_embed(data, offset):
     shown = len(embed.fields)
     embed.set_footer(text=f"{offset + 1:,}–{offset + shown:,} of {total:,} • {credit}")
     return embed, shown
+
+
+class SearchView(discord.ui.View):
+    """Page through one user's search while respecting Discord's embed limits."""
+
+    def __init__(self, author_id, session, query, resource_type, limit):
+        super().__init__(timeout=180)
+        self.author_id = author_id
+        self.session = session
+        self.query = query
+        self.resource_type = resource_type
+        self.limit = limit
+        self.message = None
+        self.lock = asyncio.Lock()
+        # Long paths can shorten a page. Store actual offsets for Previous.
+        self.offsets = [0]
+        self.shown = 0
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id == self.author_id:
+            return True
+        await interaction.response.send_message(
+            "Run /hashdb to navigate your own results.", ephemeral=True
+        )
+        return False
+
+    async def load_page(self, offsets):
+        offset = offsets[-1]
+        data = await search(self.session, self.query, self.resource_type, self.limit, offset)
+        embed, shown = result_embed(data, offset)
+        self.offsets = offsets
+        self.shown = shown
+        self.previous.disabled = len(offsets) == 1
+        self.next_page.disabled = not shown or offset + shown >= data["total"]
+        return embed
+
+    async def navigate(self, interaction, forward):
+        await interaction.response.defer()
+        if self.lock.locked() or self.is_finished():
+            return
+
+        async with self.lock:
+            if forward:
+                if self.next_page.disabled:
+                    return
+                offsets = self.offsets + [self.offsets[-1] + self.shown]
+            else:
+                if self.previous.disabled:
+                    return
+                offsets = self.offsets[:-1]
+
+            try:
+                embed = await self.load_page(offsets)
+            except SEARCH_ERRORS:
+                await interaction.followup.send(SEARCH_ERROR_MESSAGE, ephemeral=True)
+                return
+
+            if not self.is_finished():
+                await interaction.edit_original_response(embed=embed, view=self)
+
+    @discord.ui.button(label="Previous")
+    async def previous(self, interaction, button):
+        await self.navigate(interaction, False)
+
+    @discord.ui.button(label="Next")
+    async def next_page(self, interaction, button):
+        await self.navigate(interaction, True)
+
+    @discord.ui.button(label="Close", style=discord.ButtonStyle.danger)
+    async def close(self, interaction, button):
+        await interaction.response.defer()
+        self.stop()
+        await interaction.delete_original_response()
+
+    async def on_timeout(self):
+        for button in self.children:
+            button.disabled = True
+        if self.message:
+            with suppress(discord.HTTPException):
+                await self.message.edit(view=self)
 
 
 @cog_i18n(_)
@@ -127,64 +208,19 @@ class HashDB(commands.Cog):
         if ctx.interaction:
             await ctx.defer()
 
-        message = None
-        offset = 0
-        # Pages can vary in size when paths are long. Remember each start.
-        previous_offsets = []
-
-        def check(reaction, user):
-            return (
-                reaction.message.id == message.id
-                and user == ctx.author
-                and str(reaction.emoji) in (PREVIOUS, CLOSE, NEXT)
-            )
-
         timeout = aiohttp.ClientTimeout(total=15)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            while True:
-                try:
-                    data = await search(session, string, resourcetype, numberofresults, offset)
-                    embed, shown = result_embed(data, offset)
-                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError):
-                    await ctx.send("Could not load HitmanDB results. Please try again later.")
-                    break
+            view = SearchView(ctx.author.id, session, string, resourcetype, numberofresults)
+            try:
+                embed = await view.load_page([0])
+            except SEARCH_ERRORS:
+                await ctx.send(SEARCH_ERROR_MESSAGE)
+                return
 
-                if message is None:
-                    message = await ctx.reply(embed=embed)
-                    if not shown or shown >= data["total"]:
-                        return
-                    try:
-                        for emoji in (PREVIOUS, CLOSE, NEXT):
-                            await message.add_reaction(emoji)
-                    except discord.Forbidden:
-                        await ctx.send("I need permission to add reactions to show more results.")
-                        break
-                else:
-                    await message.edit(embed=embed)
+            if view.next_page.disabled:
+                await ctx.reply(embed=embed)
+                return
 
-                try:
-                    while True:
-                        reaction, user = await ctx.bot.wait_for(
-                            "reaction_add", timeout=30, check=check
-                        )
-                        emoji = str(reaction.emoji)
-                        if emoji == CLOSE:
-                            await message.delete()
-                            return
-
-                        with suppress(discord.Forbidden):
-                            await message.remove_reaction(reaction, user)
-
-                        if emoji == PREVIOUS and previous_offsets:
-                            offset = previous_offsets.pop()
-                            break
-                        if emoji == NEXT and shown and offset + shown < data["total"]:
-                            previous_offsets.append(offset)
-                            offset += shown
-                            break
-                except asyncio.TimeoutError:
-                    break
-
-        if message is not None:
-            with suppress(discord.HTTPException):
-                await message.clear_reactions()
+            view.message = await ctx.reply(embed=embed, view=view)
+            # Keep the HTTP session open until Close or the inactivity timeout.
+            await view.wait()
