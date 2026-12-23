@@ -1,202 +1,190 @@
-from discord.ext.commands import bot
-from discord.ext.commands.help import Paginator
-from redbot.core import commands, app_commands
+import asyncio
+import re
+from contextlib import suppress
+
+import aiohttp
+import discord
+from redbot.core import commands
 from redbot.core.bot import Red
 from redbot.core.i18n import Translator, cog_i18n
-import asyncio
-import discord
-import requests
+
+from .resource import SITE, ResourceView
 
 _ = Translator("Converters", __file__)
 
+PREVIOUS, CLOSE, NEXT = "◀️", "❌", "▶️"
+
+
+async def search(session, query, resource_type, limit, offset):
+    params = {"q": query, "limit": limit, "offset": offset}
+    if resource_type.lower() != "any":
+        params["type"] = resource_type.upper()
+
+    async with session.get(f"{SITE}/api/search", params=params) as response:
+        response.raise_for_status()
+        data = await response.json()
+
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise ValueError("Invalid search results")
+    if not isinstance(data.get("total"), int):
+        raise ValueError("Missing result count")
+    return data
+
+
+def result_embed(data, offset):
+    embed = discord.Embed(title="Hash Lookup", color=0xC60000)
+    total = data["total"]
+    credit = f"Powered by {SITE}"
+    if not data["results"]:
+        embed.description = "No results found."
+        embed.set_footer(text=credit)
+        return embed, 0
+
+    # Reserve room for the footer within Discord's 6,000-character budget.
+    for result in data["results"][:25]:
+        name = f"{result['hash']}.{result['type']}"
+        path = result["path"]
+        if len(path) > 1022:
+            path = path[:1021] + "…"
+        value = f"`{path}`" if path else "Unknown path"
+        if len(embed) + len(name) + len(value) > 5850:
+            break
+        embed.add_field(name=name, value=value, inline=False)
+
+    shown = len(embed.fields)
+    embed.set_footer(text=f"{offset + 1:,}–{offset + shown:,} of {total:,} • {credit}")
+    return embed, shown
+
+
 @cog_i18n(_)
 class HashDB(commands.Cog):
-    """HashDB Cog"""
+    """Search HitmanDB for resource hashes and paths."""
+
     def __init__(self, bot: Red):
         self.bot = bot
 
     async def red_delete_data_for_user(self, **kwargs):
-        """Nothing to delete"""
+        """Nothing to delete."""
         return
 
     @commands.hybrid_command()
-    async def hashdb(self, ctx: commands.Context, string, resourcetype: str = "any", numberofresults: int = 10):
-        """
-        Searches for a hash using hitmandb.glaciermodding.org
+    async def resource(self, ctx: commands.Context, hash: str):
+        """Show resource details and build history for a 16-digit hexadecimal hash."""
+        query = hash.strip().upper()
+        if not re.fullmatch(r"[0-9A-F]{16}", query):
+            await ctx.reply("Enter a valid 16-character hexadecimal hash.")
+            return
+
+        if ctx.interaction:
+            await ctx.defer()
+
+        timeout = aiohttp.ClientTimeout(total=15)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                data = await search(session, query, "any", 25, 0)
+                if not data["results"]:
+                    await ctx.reply("Resource not found.")
+                    return
+                if data["total"] > 25:
+                    await ctx.reply(f"Too many resource types to list. Open {SITE}/#explore?q={query}")
+                    return
+
+                async with session.get(f"{SITE}/api/catalog") as response:
+                    response.raise_for_status()
+                    catalog = await response.json()
+
+            view = ResourceView(ctx.author.id, data["results"], catalog)
+            embed = view.render()
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, IndexError, TypeError):
+            await ctx.send("Could not load HitmanDB resource details. Please try again later.")
+            return
+
+        view.message = await ctx.reply(embed=embed, view=view)
+
+    @commands.hybrid_command()
+    async def hashdb(
+        self,
+        ctx: commands.Context,
+        string: str,
+        resourcetype: str = "any",
+        numberofresults: int = 10,
+    ):
+        """Search HitmanDB by hash or path.
 
         Parameters
         ----------
         string : str
             The hash or path to search for.
-        
         resourcetype : str
-            The type of resource to search for.
-            Valid options are:
-            - `any` and all the formats located at https://wiki.glaciermodding.org/glacier2/fileformats
-        
+            A resource type such as TEMP, or any for all types.
         numberofresults : int
-            The number of results to return.
-
-        Usage:
-        `[p]hashdb <string> [Resource Type] [Number of results]`
+            Results requested per page (1–30). Long pages may be split.
         """
-        if numberofresults < 0:
-            await ctx.reply("Negative number of results is not allowed.")
-        elif numberofresults > 30:
-            await ctx.reply("Number of results cannot exceed 30.")
+        if not 1 <= numberofresults <= 30:
+            await ctx.reply("Choose between 1 and 30 results.")
             return
-        else:
-            url = "https://hitmandb.glaciermodding.org/search"
-            pagenumber = 0
 
-            reqJson = {
-                "search_term": string,
-                "number_of_results": numberofresults,
-                "resource_type": resourcetype,
-                "page_number": pagenumber,
-            }
+        if ctx.interaction:
+            await ctx.defer()
 
-            response = requests.post(url, json=reqJson)
+        message = None
+        offset = 0
+        # Pages can vary in size when paths are long. Remember each start.
+        previous_offsets = []
 
-            if response.status_code == 200:
-                data = response.json()
-                entry = data
-            else:
-                return await ctx.send(
-                    "Something went wrong. Please try again later."
-                )
+        def check(reaction, user):
+            return (
+                reaction.message.id == message.id
+                and user == ctx.author
+                and str(reaction.emoji) in (PREVIOUS, CLOSE, NEXT)
+            )
 
-            embed = discord.Embed(title="Hash Lookup", color=0xC60000)
-
-            if not entry["results"]:
-                embed.add_field(name="Error", value="No Results", inline=False)
-            else:
-                for y in range(len(entry["results"])):
-                    result = entry["results"][y]
-                    if not result["string"]:
-                        embed.add_field(
-                            name="{}.{}".format(result["hash"], result["type"]),
-                            value="Unknown string",
-                            inline=False,
-                        )
-                    else:
-                        embed.add_field(
-                            name="{}.{}".format(result["hash"], result["type"]),
-                            value="`" + "{}".format(result["string"]) + "`",
-                            inline=False,
-                        )
-
-            embed.set_footer(text="Powered by https://hitmandb.glaciermodding.org")
-
-            embed1 = await ctx.reply(embed=embed)
-            await embed1.add_reaction("◀️")
-            await embed1.add_reaction("❌")
-            await embed1.add_reaction("▶️")
-
-            def check(reaction, user):
-                return (
-                    reaction.message.id == embed1.id
-                    and user == ctx.author
-                    and str(reaction.emoji) in ["◀️", "❌", "▶️"]
-                )
-
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             while True:
                 try:
-                    reaction, user = await ctx.bot.wait_for(
-                        "reaction_add", timeout=30, check=check
-                    )
+                    data = await search(session, string, resourcetype, numberofresults, offset)
+                    embed, shown = result_embed(data, offset)
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError):
+                    await ctx.send("Could not load HitmanDB results. Please try again later.")
+                    break
 
-                    if str(reaction.emoji) == "▶️" and entry["results"]:
-                        pagenumber += 1
-                        reqJson = {
-                            "search_term": string,
-                            "number_of_results": numberofresults,
-                            "resource_type": resourcetype,
-                            "page_number": pagenumber,
-                        }
-
-                        response = requests.post(url, json=reqJson)
-                        data = response.json()
-                        entry = data
-
-                        embed = discord.Embed(title="Hash Lookup", color=0xC60000)
-
-                        if not entry["results"]:
-                            embed.add_field(name="Error", value="No Results", inline=False)
-                        else:
-                            for y in range(len(entry["results"])):
-                                result = entry["results"][y]
-                                if not result["string"]:
-                                    embed.add_field(
-                                        name="{}.{}".format(result["hash"], result["type"]),
-                                        value="Unknown string",
-                                        inline=False,
-                                    )
-                                else:
-                                    embed.add_field(
-                                        name="{}.{}".format(result["hash"], result["type"]),
-                                        value="`" + "{}".format(result["string"]) + "`",
-                                        inline=False,
-                                    )
-
-                        embed.set_footer(
-                            text=f"Powered by https://hitmandb.glaciermodding.org - Page {pagenumber}"
-                        )
-                        await embed1.edit(embed=embed)
-                        try:
-                            await embed1.remove_reaction(reaction, user)
-                        except:
-                            print("Missing permissions!")
-
-                    elif str(reaction.emoji) == "◀️" and pagenumber > 0:
-                        pagenumber -= 1
-                        reqJson = {
-                            "search_term": string,
-                            "number_of_results": numberofresults,
-                            "resource_type": resourcetype,
-                            "page_number": pagenumber,
-                        }
-
-                        response = requests.post(url, json=reqJson)
-                        data = response.json()
-                        entry = data
-
-                        embed = discord.Embed(title="Hash Lookup", color=0xC60000)
-
-                        if not entry["results"]:
-                            embed.add_field(name="Error", value="No Results", inline=False)
-                        else:
-                            for y in range(len(entry["results"])):
-                                result = entry["results"][y]
-                                if not result["string"]:
-                                    embed.add_field(
-                                        name="{}.{}".format(result["hash"], result["type"]),
-                                        value="Unknown string",
-                                        inline=False,
-                                    )
-                                else:
-                                    embed.add_field(
-                                        name="{}.{}".format(result["hash"], result["type"]),
-                                        value="`" + "{}".format(result["string"]) + "`",
-                                        inline=False,
-                                    )
-
-                        embed.set_footer(
-                            text=f"Powered by https://hitmandb.glaciermodding.org - Page {pagenumber}"
-                        )
-                        await embed1.edit(embed=embed)
-                        try:
-                            await embed1.remove_reaction(reaction, user)
-                        except:
-                            print("Missing permissions!")
-
-                    elif str(reaction.emoji) == "❌":
-                        await embed1.delete()
-
-                except asyncio.TimeoutError:
+                if message is None:
+                    message = await ctx.reply(embed=embed)
+                    if not shown or shown >= data["total"]:
+                        return
                     try:
-                        await embed1.clear_reactions()
+                        for emoji in (PREVIOUS, CLOSE, NEXT):
+                            await message.add_reaction(emoji)
+                    except discord.Forbidden:
+                        await ctx.send("I need permission to add reactions to show more results.")
                         break
-                    except Exception:
-                        break
-                    # ending the loop if user doesn't react after x seconds
+                else:
+                    await message.edit(embed=embed)
+
+                try:
+                    while True:
+                        reaction, user = await ctx.bot.wait_for(
+                            "reaction_add", timeout=30, check=check
+                        )
+                        emoji = str(reaction.emoji)
+                        if emoji == CLOSE:
+                            await message.delete()
+                            return
+
+                        with suppress(discord.Forbidden):
+                            await message.remove_reaction(reaction, user)
+
+                        if emoji == PREVIOUS and previous_offsets:
+                            offset = previous_offsets.pop()
+                            break
+                        if emoji == NEXT and shown and offset + shown < data["total"]:
+                            previous_offsets.append(offset)
+                            offset += shown
+                            break
+                except asyncio.TimeoutError:
+                    break
+
+        if message is not None:
+            with suppress(discord.HTTPException):
+                await message.clear_reactions()
